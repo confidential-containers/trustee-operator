@@ -146,6 +146,22 @@ spec:
                     set when profile is custom
                   rule: self.profile == 'custom' || (!has(self.minVersion) && !has(self.maxVersion)
                     && !has(self.ciphers) && !has(self.groups))
+              trusteeVersion:
+                description: |-
+                  TrusteeVersion specifies which trustee version to use for this deployment.
+                  Templates bundle configuration files and compatible operand images.
+                  If not specified on an existing TrusteeConfig, the operator pins the
+                  existing operand image and does not report a version (legacy behavior,
+                  e.g. after an operator upgrade); other changes still reconcile. Set
+                  "default" to explicitly use the current stable version. A newly created
+                  TrusteeConfig without a version uses "default".
+                  An explicit version is authoritative: its image is preserved across
+                  operator upgrades even if a newer operator no longer bundles its
+                  templates. In that case the existing operand image is pinned and the
+                  situation is reported in status instead of rolling to the new default.
+                  Examples: "v0.23", "default"
+                pattern: ^(v\d+\.\d+|default)$
+                type: string
             required:
             - profileType
             type: object
@@ -214,6 +230,13 @@ spec:
               statusDescription:
                 description: StatusDescription provides a human-readable description
                   of the current status
+                type: string
+              trusteeVersion:
+                description: |-
+                  TrusteeVersion indicates the trustee version currently deployed by this
+                  operator. It is empty when the version is unknown, e.g. for a legacy
+                  TrusteeConfig created before version selection was introduced, or when a
+                  legacy operand is preserved after an operator upgrade.
                 type: string
             type: object
         type: object

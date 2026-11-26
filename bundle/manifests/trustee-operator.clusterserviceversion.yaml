@@ -5,8 +5,8 @@ metadata:
     alm-examples: '[]'
     capabilities: Basic Install
     categories: Security
-    containerImage: quay.io/confidential-containers/trustee-operator:v0.22.0
-    createdAt: "2026-11-27T13:31:35Z"
+    containerImage: quay.io/confidential-containers/trustee-operator:v0.23.0
+    createdAt: "2026-11-30T17:01:42Z"
     features.operators.openshift.io/disconnected: "true"
     features.operators.openshift.io/fips-compliant: "false"
     features.operators.openshift.io/proxy-aware: "true"
@@ -18,7 +18,7 @@ metadata:
     operators.operatorframework.io/builder: operator-sdk-v1.42.3
     operators.operatorframework.io/project_layout: go.kubebuilder.io/v4
     support: Confidential Containers Community
-  name: trustee-operator.v0.22.0
+  name: trustee-operator.v0.23.0
   namespace: placeholder
 spec:
   apiservicedefinitions: {}
@@ -200,16 +200,18 @@ spec:
                     fieldRef:
                       fieldPath: metadata.namespace
                 - name: OPERATOR_IMAGE_NAME
-                  value: quay.io/confidential-containers/trustee-operator:v0.22.0
+                  value: quay.io/confidential-containers/trustee-operator:v0.23.0
                 - name: KBS_IMAGE_NAME
-                  value: ghcr.io/confidential-containers/staged-images/kbs:b2442c222485b6ec5d6dee09d5a30bb561ff3622
+                  value: ghcr.io/confidential-containers/key-broker-service:built-in-as-v0.23.0
                 - name: KBS_IMAGE_NAME_MICROSERVICES
-                  value: ghcr.io/confidential-containers/key-broker-service:v0.22.0
+                  value: ghcr.io/confidential-containers/key-broker-service:v0.23.0
                 - name: AS_IMAGE_NAME
                   value: ghcr.io/confidential-containers/staged-images/coco-as-grpc:latest
                 - name: RVPS_IMAGE_NAME
                   value: ghcr.io/confidential-containers/staged-images/rvps:latest
-                image: quay.io/confidential-containers/trustee-operator:v0.22.0
+                - name: WATCH_MODE
+                  value: single-namespace
+                image: quay.io/confidential-containers/trustee-operator:v0.23.0
                 livenessProbe:
                   httpGet:
                     path: /healthz
@@ -302,5 +304,12 @@ spec:
   provider:
     name: Confidential Containers Community
     url: https://github.com/confidential-containers
-  replaces: trustee-operator.v0.21.0
-  version: 0.22.0
+  relatedImages:
+  - image: quay.io/confidential-containers/trustee-operator:v0.23.0
+    name: trustee-operator
+  - image: ghcr.io/confidential-containers/key-broker-service:built-in-as-v0.22.0
+    name: trustee-v0-22
+  - image: ghcr.io/confidential-containers/key-broker-service:built-in-as-v0.23.0
+    name: trustee-v0-23
+  replaces: trustee-operator.v0.22.0
+  version: 0.23.0
