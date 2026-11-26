@@ -32,9 +32,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	confidentialcontainersorgv1alpha1 "github.com/confidential-containers/trustee-operator/api/v1alpha1"
 )
@@ -51,6 +53,12 @@ type TrusteeConfigReconciler struct {
 	trusteeVersion string
 	log            logr.Logger
 	namespace      string
+	// WatchMode selects how many namespaces the operator reconciles:
+	// WatchModeSingleNamespace (default) or WatchModeMultiNamespace.
+	WatchMode string
+	// WatchNamespace is the single namespace to watch when WatchMode is
+	// WatchModeSingleNamespace. It is ignored in multi-namespace mode.
+	WatchNamespace string
 }
 
 //+kubebuilder:rbac:groups=confidentialcontainers.org,resources=trusteeconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -172,8 +180,18 @@ func (r *TrusteeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// operand image metadata.
 	r.getTemplateManager()
 
+	// Select the namespace filter based on the watch mode:
+	//   single-namespace: restrict to WatchNamespace (the operator's namespace)
+	//   multi-namespace:  restrict to namespaces labelled TrusteeNamespaceLabel=true
+	var watchPredicate predicate.Predicate
+	if r.WatchMode == WatchModeMultiNamespace {
+		watchPredicate = labeledNamespacePredicate(mgr.GetClient())
+	} else {
+		watchPredicate = namespacePredicate(r.WatchNamespace)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}).
+		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}, builder.WithPredicates(watchPredicate)).
 		// Watch the KbsConfig this controller creates so that a status change
 		// (e.g. IsReady transitioning to true) re-triggers TrusteeConfig reconcile.
 		Watches(

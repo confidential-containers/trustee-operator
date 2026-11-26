@@ -24,8 +24,17 @@ const (
 	// KBS Deployment name
 	KbsDeploymentName = "trustee-deployment"
 
-	// KBS operator default namespace
-	KbsOperatorNamespace = "trustee-operator-system"
+	// TrusteeNamespaceLabel is the namespace label that opts a namespace into
+	// trustee management when the operator runs in multi-namespace watch mode.
+	TrusteeNamespaceLabel = "trustee.confidentialcontainers.org/enabled"
+
+	// WatchModeSingleNamespace makes the operator watch only its own namespace
+	// (POD_NAMESPACE). This is the default and preserves backward compatibility.
+	WatchModeSingleNamespace = "single-namespace"
+
+	// WatchModeMultiNamespace makes the operator watch every namespace labelled
+	// with TrusteeNamespaceLabel=true.
+	WatchModeMultiNamespace = "multi-namespace"
 
 	// Default KBS image name
 	DefaultKbsImageName = "ghcr.io/confidential-containers/key-broker-service:latest"

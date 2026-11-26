@@ -61,7 +61,9 @@ spec:
           - namespaces
           verbs:
           - get
+          - list
           - update
+          - watch
         - apiGroups:
           - ""
           resources:

@@ -95,6 +95,13 @@ spec:
           value: ghcr.io/confidential-containers/staged-images/coco-as-grpc:latest
         - name: RVPS_IMAGE_NAME
           value: ghcr.io/confidential-containers/staged-images/rvps:latest
+        # WATCH_MODE controls how many namespaces the operator reconciles.
+        #   single-namespace (default): watch only the operator's own namespace
+        #     (POD_NAMESPACE). Backward compatible with existing installations.
+        #   multi-namespace: watch all namespaces labelled
+        #     trustee.confidentialcontainers.org/enabled=true.
+        - name: WATCH_MODE
+          value: single-namespace
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
