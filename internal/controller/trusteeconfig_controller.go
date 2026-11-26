@@ -22,7 +22,6 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
-	"os"
 	"text/template"
 
 	"github.com/go-logr/logr"
@@ -43,10 +42,15 @@ import (
 // TrusteeConfigReconciler reconciles a TrusteeConfig object
 type TrusteeConfigReconciler struct {
 	client.Client
-	Scheme        *runtime.Scheme
-	trusteeConfig *confidentialcontainersorgv1alpha1.TrusteeConfig
-	log           logr.Logger
-	namespace     string
+	Scheme          *runtime.Scheme
+	trusteeConfig   *confidentialcontainersorgv1alpha1.TrusteeConfig
+	templateManager *TemplateManager
+	// trusteeVersion is the resolved template version for the TrusteeConfig
+	// currently being reconciled (e.g. "v0.22"). It is set at the start of
+	// Reconcile and used by the template-loading helpers.
+	trusteeVersion string
+	log            logr.Logger
+	namespace      string
 }
 
 //+kubebuilder:rbac:groups=confidentialcontainers.org,resources=trusteeconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -86,6 +90,16 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		r.log.Info("TrusteeConfig is being deleted")
 		return ctrl.Result{}, nil
 	}
+
+	// Resolve the trustee version from the spec. An unset version resolves
+	// through the "default" symlink to the current stable version.
+	trusteeMetadata, err := r.resolveTrusteeVersion()
+	if err != nil {
+		r.log.Error(err, "Failed to resolve trustee version")
+		return ctrl.Result{}, err
+	}
+	r.trusteeVersion = trusteeMetadata.Version
+	r.log.Info("Resolved trustee version", "requested", r.trusteeConfig.Spec.TrusteeVersion, "resolved", r.trusteeVersion)
 
 	// Build the KbsConfigSpec based on TrusteeConfig
 	kbsConfigSpec, err := r.buildKbsConfigSpec(ctx)
@@ -150,6 +164,10 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *TrusteeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Initialize the template manager used to resolve versioned templates and
+	// operand image metadata.
+	r.getTemplateManager()
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}).
 		// Watch the KbsConfig this controller creates so that a status change
@@ -408,6 +426,33 @@ func profileTransitionDescription(applied, desired confidentialcontainersorgv1al
 		desired, applied)
 }
 
+// getTemplateManager returns the reconciler's template manager, creating it with
+// the default base path if it has not been initialized yet.
+func (r *TrusteeConfigReconciler) getTemplateManager() *TemplateManager {
+	if r.templateManager == nil {
+		r.templateManager = NewTemplateManager("")
+	}
+
+	return r.templateManager
+}
+
+// resolveTrusteeVersion validates the requested trustee version and returns its
+// metadata. An unset version resolves through the "default" symlink.
+func (r *TrusteeConfigReconciler) resolveTrusteeVersion() (*VersionMetadata, error) {
+	requestedVersion := r.trusteeConfig.Spec.TrusteeVersion
+
+	if err := r.getTemplateManager().ValidateVersion(requestedVersion); err != nil {
+		return nil, fmt.Errorf("trustee version %q is not available: %w", requestedVersion, err)
+	}
+
+	metadata, err := r.getTemplateManager().GetVersionMetadata(requestedVersion)
+	if err != nil {
+		return nil, err
+	}
+
+	return metadata, nil
+}
+
 // buildKbsConfigSpec builds the KbsConfigSpec based on TrusteeConfig.
 // Returns an error if any required resource cannot be created so that
 // Reconcile can return the error and let controller-runtime retry rather
@@ -604,24 +649,24 @@ func (r *TrusteeConfigReconciler) getHttpsCertSecretName() string {
 
 // generateKbsTomlConfig generates the TOML configuration for KBS
 func (r *TrusteeConfigReconciler) generateKbsTomlConfig() (string, error) {
-	var templateFile string
+	var templateName string
 
 	// Select template file based on profile type
 	switch r.trusteeConfig.Spec.Profile {
 	case confidentialcontainersorgv1alpha1.ProfileTypeRestrictive:
-		templateFile = "/config/templates/kbs-config-restricted.toml"
+		templateName = "kbs-config-restricted.toml"
 		r.log.Info("Using restricted configuration template")
 	case confidentialcontainersorgv1alpha1.ProfileTypePermissive:
-		templateFile = "/config/templates/kbs-config-permissive.toml"
+		templateName = "kbs-config-permissive.toml"
 		r.log.Info("Using permissive configuration template")
 	default:
 		return "", validateProfileType(r.trusteeConfig.Spec.Profile)
 	}
 
-	// Read the template file
-	templateContent, err := os.ReadFile(templateFile)
+	// Read the template file for the resolved trustee version
+	templateContent, err := r.getTemplateManager().LoadTemplate(r.trusteeVersion, templateName)
 	if err != nil {
-		r.log.Error(err, "Failed to read config template", "template", templateFile)
+		r.log.Error(err, "Failed to read config template", "template", templateName, "trusteeVersion", r.trusteeVersion)
 		return "", err
 	}
 
@@ -629,7 +674,7 @@ func (r *TrusteeConfigReconciler) generateKbsTomlConfig() (string, error) {
 	tlsData := GetTLSConfigFromTlsConfig(r.trusteeConfig.Spec.TlsConfig)
 
 	// Parse template
-	tmpl, err := template.New("kbs-config").Parse(string(templateContent))
+	tmpl, err := template.New("kbs-config").Parse(templateContent)
 	if err != nil {
 		r.log.Error(err, "Failed to parse template")
 		return "", fmt.Errorf("failed to parse template: %w", err)
@@ -1213,7 +1258,7 @@ func (r *TrusteeConfigReconciler) generateAttestationKeySecret(keyData []byte) (
 
 // generateResourcePolicyConfigMap creates a ConfigMap for resource policy
 func (r *TrusteeConfigReconciler) generateResourcePolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRego, err := generateResourcePolicyRego(r.isIBMSE(), string(r.trusteeConfig.Spec.Profile))
+	policyRego, err := generateResourcePolicyRego(r.getTemplateManager(), r.trusteeVersion, r.isIBMSE(), string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -1265,7 +1310,7 @@ func (r *TrusteeConfigReconciler) createOrUpdateResourcePolicyConfigMap(ctx cont
 
 // generateRvpsReferenceValuesConfigMap creates a ConfigMap for RVPS reference values
 func (r *TrusteeConfigReconciler) generateRvpsReferenceValuesConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	referenceValuesJson, err := generateRvpsReferenceValues()
+	referenceValuesJson, err := generateRvpsReferenceValues(r.getTemplateManager(), r.trusteeVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -1317,7 +1362,7 @@ func (r *TrusteeConfigReconciler) createOrUpdateRvpsReferenceValuesConfigMap(ctx
 
 // generateAttestationPolicyConfigMap creates a ConfigMap for CPU attestation policy
 func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRego, err := generateCpuAttestationPolicyRego(string(r.trusteeConfig.Spec.Profile))
+	policyRego, err := generateCpuAttestationPolicyRego(r.getTemplateManager(), r.trusteeVersion, string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -1342,7 +1387,7 @@ func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context
 
 // generateGpuAttestationPolicyConfigMap creates a ConfigMap for GPU attestation policy
 func (r *TrusteeConfigReconciler) generateGpuAttestationPolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRegoGPU, err := generateGpuAttestationPolicyRego(string(r.trusteeConfig.Spec.Profile))
+	policyRegoGPU, err := generateGpuAttestationPolicyRego(r.getTemplateManager(), r.trusteeVersion, string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}

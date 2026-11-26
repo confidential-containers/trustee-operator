@@ -146,6 +146,14 @@ spec:
                     set when profile is custom
                   rule: self.profile == 'custom' || (!has(self.minVersion) && !has(self.maxVersion)
                     && !has(self.ciphers) && !has(self.groups))
+              trusteeVersion:
+                description: |-
+                  TrusteeVersion specifies which trustee version to use for this deployment.
+                  Templates bundle configuration files and compatible operand images.
+                  If not specified, defaults to "default" (current stable version).
+                  Examples: "v0.21", "v0.22", "v0.23", "default"
+                pattern: ^(v\d+\.\d+|default)$
+                type: string
             required:
             - profileType
             type: object
@@ -214,6 +222,10 @@ spec:
               statusDescription:
                 description: StatusDescription provides a human-readable description
                   of the current status
+                type: string
+              trusteeVersion:
+                description: TrusteeVersion indicates the actual trustee version currently
+                  deployed
                 type: string
             type: object
         type: object

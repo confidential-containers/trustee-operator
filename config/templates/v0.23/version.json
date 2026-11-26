@@ -1,0 +1,4 @@
+{
+  "version": "v0.23",
+  "trusteeImage": "ghcr.io/confidential-containers/key-broker-service:built-in-as-v0.23.0"
+}

@@ -321,6 +321,14 @@ type TrusteeConfigSpec struct {
 	// If not specified, defaults to "intermediate" profile (TLS 1.2+)
 	// +optional
 	TlsConfig *TlsConfig `json:"tlsConfig,omitempty"`
+
+	// TrusteeVersion specifies which trustee version to use for this deployment.
+	// Templates bundle configuration files and compatible operand images.
+	// If not specified, defaults to "default" (current stable version).
+	// Examples: "v0.21", "v0.22", "v0.23", "default"
+	// +optional
+	// +kubebuilder:validation:Pattern=`^(v\d+\.\d+|default)$`
+	TrusteeVersion string `json:"trusteeVersion,omitempty"`
 }
 
 // TrusteeConfigStatus defines the observed state of TrusteeConfig
@@ -343,6 +351,10 @@ type TrusteeConfigStatus struct {
 	// surfaced in statusDescription.
 	// +optional
 	AppliedProfile ProfileType `json:"appliedProfile,omitempty"`
+
+	// TrusteeVersion indicates the actual trustee version currently deployed
+	// +optional
+	TrusteeVersion string `json:"trusteeVersion,omitempty"`
 }
 
 //+kubebuilder:object:root=true
