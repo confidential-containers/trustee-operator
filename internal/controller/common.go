@@ -96,13 +96,21 @@ const (
 	kbsDefaultLocalCacheDir = "/opt/confidential-containers/attestation-service/kds-store/vcek"
 )
 
-func standardLabels(instanceName, component string) map[string]string {
-	return map[string]string{
+// standardLabels returns the common app.kubernetes.io labels applied to
+// operator-managed resources. When version is non-empty, it is added as the
+// app.kubernetes.io/version label to record the trustee template/operand version
+// (e.g. "v0.22" or "default").
+func standardLabels(instanceName, component, version string) map[string]string {
+	labels := map[string]string{
 		"app.kubernetes.io/managed-by": "trustee-operator",
 		"app.kubernetes.io/part-of":    "trustee",
 		"app.kubernetes.io/instance":   instanceName,
 		"app.kubernetes.io/component":  component,
 	}
+	if version != "" {
+		labels["app.kubernetes.io/version"] = version
+	}
+	return labels
 }
 
 func hasStandardLabels(existing map[string]string, expected map[string]string) bool {

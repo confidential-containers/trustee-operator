@@ -50,11 +50,12 @@ import (
 // KbsConfigReconciler reconciles a KbsConfig object
 type KbsConfigReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
-	Recorder  events.EventRecorder
-	kbsConfig *confidentialcontainersorgv1alpha1.KbsConfig
-	log       logr.Logger
-	namespace string
+	Scheme          *runtime.Scheme
+	Recorder        events.EventRecorder
+	kbsConfig       *confidentialcontainersorgv1alpha1.KbsConfig
+	templateManager *TemplateManager
+	log             logr.Logger
+	namespace       string
 	// IsOpenShift toggles OpenShift-specific NetworkPolicy peers (openshift-dns
 	// namespace, ingress router). It defaults to false, i.e. vanilla Kubernetes behavior.
 	IsOpenShift bool
@@ -254,6 +255,7 @@ func (r *KbsConfigReconciler) newKbsService(ctx context.Context) *corev1.Service
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: r.namespace,
 			Name:      KbsServiceName,
+			Labels:    standardLabels(r.kbsConfig.Name, "service", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
@@ -625,11 +627,14 @@ func (r *KbsConfigReconciler) newKbsDeployment(ctx context.Context) (*appsv1.Dep
 		return nil, err
 	}
 
-	// Create the deployment
+	// Create the deployment. The pod selector (labels) is kept minimal and
+	// stable ("app: kbs") because selectors are immutable; the version label is
+	// added only to the Deployment's own metadata.
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      KbsDeploymentName,
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.kbsConfig.Name, "deployment", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -778,12 +783,46 @@ func (r *KbsConfigReconciler) buildSecretConverterInitContainer(volumeMounts []c
 	}, nil
 }
 
+// getTemplateManager returns the reconciler's template manager, creating it with
+// the default base path if it has not been initialized yet.
+func (r *KbsConfigReconciler) getTemplateManager() *TemplateManager {
+	if r.templateManager == nil {
+		r.templateManager = NewTemplateManager("")
+	}
+
+	return r.templateManager
+}
+
+// resolveTrusteeImage returns the operand image from the version.json of the
+// trustee version selected on the KbsConfig. An unset version resolves through
+// the "default" symlink. It returns an empty string if the version cannot be
+// resolved, letting the caller fall back to DefaultKbsImageName.
+func (r *KbsConfigReconciler) resolveTrusteeImage() string {
+	version := r.kbsConfig.Spec.TrusteeVersion
+
+	metadata, err := r.getTemplateManager().GetVersionMetadata(version)
+	if err != nil {
+		r.log.Error(err, "Failed to resolve trustee image from version metadata; falling back to default",
+			"trusteeVersion", version)
+		return ""
+	}
+
+	return metadata.TrusteeImage
+}
+
 func (r *KbsConfigReconciler) buildKbsContainer(volumeMounts []corev1.VolumeMount,
 	securityContext *corev1.SecurityContext, env []corev1.EnvVar,
 	kbsDeploymentType confidentialcontainersorgv1alpha1.DeploymentType) corev1.Container {
 	var imageName string
 	if kbsDeploymentType == confidentialcontainersorgv1alpha1.DeploymentTypeAllInOne {
+		// Image selection precedence (AllInOne only):
+		//  1. KBS_IMAGE_NAME env var (operator-level override for dev/airgap)
+		//  2. trusteeImage from the version.json of the resolved trustee version
+		//  3. DefaultKbsImageName (hardcoded last-resort fallback)
 		imageName = os.Getenv("KBS_IMAGE_NAME")
+		if imageName == "" {
+			imageName = r.resolveTrusteeImage()
+		}
 	} else {
 		imageName = os.Getenv("KBS_IMAGE_NAME_MICROSERVICES")
 	}

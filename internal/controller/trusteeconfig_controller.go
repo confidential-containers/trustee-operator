@@ -122,6 +122,10 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		Name:       kbsConfig.Name,
 		Namespace:  kbsConfig.Namespace,
 	}
+
+	// Record the resolved trustee version actually deployed (not the raw user
+	// input, which may be empty or "default").
+	r.trusteeConfig.Status.TrusteeVersion = r.trusteeVersion
 	// TrusteeConfig is only considered ready when the underlying KbsConfig
 	// deployment is also ready. The Watches(&KbsConfig{}) in SetupWithManager
 	// will re-trigger this reconcile when KbsConfig.Status.IsReady transitions
@@ -385,7 +389,7 @@ func (r *TrusteeConfigReconciler) mergeKbsConfigSpecs(generatedSpec, manualSpec 
 
 // ensureSecretLabels patches standard labels onto an existing secret if missing.
 func (r *TrusteeConfigReconciler) ensureSecretLabels(ctx context.Context, secret *corev1.Secret, component string) error {
-	expected := standardLabels(r.trusteeConfig.Name, component)
+	expected := standardLabels(r.trusteeConfig.Name, component, r.trusteeVersion)
 	if hasStandardLabels(secret.Labels, expected) {
 		return nil
 	}
@@ -466,6 +470,10 @@ func (r *TrusteeConfigReconciler) buildKbsConfigSpec(ctx context.Context) (confi
 	}
 
 	spec.KbsDeploymentType = confidentialcontainersorgv1alpha1.DeploymentTypeAllInOne
+
+	// Propagate the resolved trustee version so the KbsConfig controller selects
+	// the matching operand image from version.json.
+	spec.TrusteeVersion = r.trusteeVersion
 
 	// Set default replicas to 1
 	defaultReplicas := int32(1)
@@ -702,6 +710,7 @@ func (r *TrusteeConfigReconciler) generateKbsConfigMap(ctx context.Context) (*co
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getKbsConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "kbs-config", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"kbs-config.toml": configToml,
@@ -794,7 +803,7 @@ func (r *TrusteeConfigReconciler) generateKbsAuthSecret(ctx context.Context) (*c
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "auth"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "auth", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -821,7 +830,7 @@ func (r *TrusteeConfigReconciler) generateKbsSampleSecret(ctx context.Context) (
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "sample"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "sample", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1046,7 +1055,7 @@ func (r *TrusteeConfigReconciler) generateHttpsKeySecret(keyData []byte) (*corev
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "https"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "https", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1069,7 +1078,7 @@ func (r *TrusteeConfigReconciler) generateHttpsCertSecret(certData []byte) (*cor
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "https"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "https", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1211,7 +1220,7 @@ func (r *TrusteeConfigReconciler) generateAttestationCertSecret(certData []byte)
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "attestation"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1244,7 +1253,7 @@ func (r *TrusteeConfigReconciler) generateAttestationKeySecret(keyData []byte) (
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "attestation"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1267,6 +1276,7 @@ func (r *TrusteeConfigReconciler) generateResourcePolicyConfigMap(ctx context.Co
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getResourcePolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "resource-policy", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			resourcePolicyFilename: policyRego,
@@ -1319,6 +1329,7 @@ func (r *TrusteeConfigReconciler) generateRvpsReferenceValuesConfigMap(ctx conte
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getRvpsReferenceValuesConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "rvps-reference-values", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"reference_value": referenceValuesJson,
@@ -1371,6 +1382,7 @@ func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getCpuAttestationPolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation-policy-cpu", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"default_cpu.rego": policyRego,
@@ -1396,6 +1408,7 @@ func (r *TrusteeConfigReconciler) generateGpuAttestationPolicyConfigMap(ctx cont
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getGpuAttestationPolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation-policy-gpu", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"default_gpu.rego": policyRegoGPU,
