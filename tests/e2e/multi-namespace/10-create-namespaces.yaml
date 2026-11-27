@@ -1,0 +1,11 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |
+      set -e
+      for ns in tenant-a tenant-b; do
+        kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+        kubectl label namespace "$ns" \
+          trustee.confidentialcontainers.org/enabled=true --overwrite
+      done
+      kubectl create namespace tenant-unlabeled --dry-run=client -o yaml | kubectl apply -f -

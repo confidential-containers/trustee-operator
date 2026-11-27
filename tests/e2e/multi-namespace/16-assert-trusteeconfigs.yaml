@@ -1,0 +1,15 @@
+apiVersion: confidentialcontainers.org/v1alpha1
+kind: TrusteeConfig
+metadata:
+  name: trusteeconfig-sample
+  namespace: tenant-a
+status:
+  isReady: true
+---
+apiVersion: confidentialcontainers.org/v1alpha1
+kind: TrusteeConfig
+metadata:
+  name: trusteeconfig-sample
+  namespace: tenant-b
+status:
+  isReady: true

@@ -1,0 +1,18 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 120
+commands:
+  - script: |
+      set -e
+      # Give the operator time to (incorrectly) reconcile if the label filter is broken.
+      sleep 10
+      if kubectl get kbsconfig trusteeconfig-sample-kbs-config -n tenant-unlabeled >/dev/null 2>&1; then
+        echo "unexpected KbsConfig in unlabeled namespace"
+        kubectl get kbsconfig -n tenant-unlabeled
+        exit 1
+      fi
+      if kubectl get deployment trustee-deployment -n tenant-unlabeled >/dev/null 2>&1; then
+        echo "unexpected deployment in unlabeled namespace"
+        exit 1
+      fi
+      echo "unlabeled namespace correctly ignored"

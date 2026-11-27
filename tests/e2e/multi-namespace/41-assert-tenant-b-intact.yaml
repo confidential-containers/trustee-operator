@@ -1,0 +1,25 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 180
+commands:
+  - script: |
+      set -e
+      for _ in $(seq 1 60); do
+        if ! kubectl get kbsconfig trusteeconfig-sample-kbs-config -n tenant-a >/dev/null 2>&1; then
+          break
+        fi
+        sleep 2
+      done
+      if kubectl get kbsconfig trusteeconfig-sample-kbs-config -n tenant-a >/dev/null 2>&1; then
+        echo "tenant-a KbsConfig was not deleted"
+        exit 1
+      fi
+      if kubectl get deployment trustee-deployment -n tenant-a >/dev/null 2>&1; then
+        echo "tenant-a deployment was not cleaned up"
+        exit 1
+      fi
+      READY=$(kubectl get trusteeconfig trusteeconfig-sample -n tenant-b -o jsonpath='{.status.isReady}')
+      REPLICAS=$(kubectl get deployment trustee-deployment -n tenant-b -o jsonpath='{.status.readyReplicas}')
+      test "$READY" = "true"
+      test "$REPLICAS" = "1"
+      echo "tenant-b remained healthy after tenant-a deletion"

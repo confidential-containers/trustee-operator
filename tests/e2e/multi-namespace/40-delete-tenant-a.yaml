@@ -1,0 +1,7 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |
+      set -e
+      kubectl delete trusteeconfig trusteeconfig-sample -n tenant-a \
+        --ignore-not-found --wait=true --timeout=180s

@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trustee-deployment
+  namespace: tenant-a
+status:
+  readyReplicas: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kbs-service
+  namespace: tenant-a
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trusteeconfig-sample-kbs-config
+  namespace: tenant-a
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: trusteeconfig-sample-auth-secret
+  namespace: tenant-a
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trustee-deployment
+  namespace: tenant-b
+status:
+  readyReplicas: 1
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kbs-service
+  namespace: tenant-b
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trusteeconfig-sample-kbs-config
+  namespace: tenant-b
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: trusteeconfig-sample-auth-secret
+  namespace: tenant-b

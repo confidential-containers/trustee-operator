@@ -1,0 +1,32 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 300
+commands:
+  - script: |
+      set -e
+      for ns in tenant-default tenant-v023; do
+        kubectl wait --for=condition=Available deployment/trustee-deployment \
+          -n "$ns" --timeout=240s
+      done
+
+      IMG_DEFAULT=$(kubectl get deployment trustee-deployment -n tenant-default \
+        -o jsonpath='{.spec.template.spec.containers[0].image}')
+      IMG_023=$(kubectl get deployment trustee-deployment -n tenant-v023 \
+        -o jsonpath='{.spec.template.spec.containers[0].image}')
+      LABEL_DEFAULT=$(kubectl get deployment trustee-deployment -n tenant-default \
+        -o jsonpath='{.metadata.labels.app\.kubernetes\.io/version}')
+      LABEL_023=$(kubectl get deployment trustee-deployment -n tenant-v023 \
+        -o jsonpath='{.metadata.labels.app\.kubernetes\.io/version}')
+
+      echo "tenant-default image: $IMG_DEFAULT (label $LABEL_DEFAULT)"
+      echo "tenant-v023 image: $IMG_023 (label $LABEL_023)"
+
+      case "$IMG_DEFAULT" in *v0.23*) ;; *) echo "tenant-default image does not match v0.23"; exit 1;; esac
+      case "$IMG_023" in *v0.23*) ;; *) echo "tenant-v023 image does not match v0.23"; exit 1;; esac
+      test "$LABEL_DEFAULT" = "v0.23"
+      test "$LABEL_023" = "v0.23"
+
+      # The operator-level KBS_IMAGE_NAME override must not win over an explicit
+      # trusteeVersion (see 05-enable-multi-namespace.yaml).
+      case "$IMG_DEFAULT" in *override-should-not-be-used*) echo "tenant-default used the KBS_IMAGE_NAME override instead of the pinned version"; exit 1;; esac
+      case "$IMG_023" in *override-should-not-be-used*) echo "tenant-v023 used the KBS_IMAGE_NAME override instead of the pinned version"; exit 1;; esac

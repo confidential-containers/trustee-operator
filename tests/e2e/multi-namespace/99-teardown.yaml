@@ -1,0 +1,10 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |
+      kubectl delete trusteeconfig trusteeconfig-sample -n tenant-a --ignore-not-found --wait=true --timeout=180s
+      kubectl delete trusteeconfig trusteeconfig-sample -n tenant-b --ignore-not-found --wait=true --timeout=180s
+      kubectl delete trusteeconfig trusteeconfig-sample -n tenant-unlabeled --ignore-not-found --wait=true --timeout=180s
+  - script: |
+      kubectl delete namespace tenant-a tenant-b tenant-unlabeled --ignore-not-found --wait=true --timeout=180s
+  - command: ../../scripts/uninstall-operator.sh

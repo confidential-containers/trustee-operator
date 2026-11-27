@@ -1,0 +1,10 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 60
+commands:
+  - script: |
+      set -e
+      MODE=$(kubectl get deployment trustee-operator-controller-manager \
+        -n trustee-operator-system \
+        -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="WATCH_MODE")].value}')
+      test "$MODE" = "multi-namespace"

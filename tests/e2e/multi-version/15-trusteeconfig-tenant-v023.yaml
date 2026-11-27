@@ -1,0 +1,9 @@
+apiVersion: confidentialcontainers.org/v1alpha1
+kind: TrusteeConfig
+metadata:
+  name: trusteeconfig-sample
+  namespace: tenant-v023
+spec:
+  profileType: Permissive
+  kbsServiceType: ClusterIP
+  trusteeVersion: v0.23

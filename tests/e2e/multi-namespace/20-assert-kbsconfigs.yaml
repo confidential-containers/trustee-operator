@@ -1,0 +1,15 @@
+apiVersion: confidentialcontainers.org/v1alpha1
+kind: KbsConfig
+metadata:
+  name: trusteeconfig-sample-kbs-config
+  namespace: tenant-a
+status:
+  isReady: true
+---
+apiVersion: confidentialcontainers.org/v1alpha1
+kind: KbsConfig
+metadata:
+  name: trusteeconfig-sample-kbs-config
+  namespace: tenant-b
+status:
+  isReady: true
