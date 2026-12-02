@@ -45,6 +45,10 @@ import (
 	//+kubebuilder:scaffold:imports
 )
 
+// defaultOperatorNamespace is the fallback namespace used in single-namespace
+// watch mode when POD_NAMESPACE is not set (e.g. running the manager locally).
+const defaultOperatorNamespace = "trustee-operator-system"
+
 var (
 	scheme   = runtime.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
@@ -139,29 +143,59 @@ func main() {
 		setupLog.Info("Vanilla Kubernetes cluster detected")
 	}
 
-	namespace := os.Getenv("POD_NAMESPACE")
-	if namespace == "" {
-		namespace = controller.KbsOperatorNamespace
+	// Determine the watch mode. Defaults to single-namespace for backward
+	// compatibility.
+	watchMode := os.Getenv("WATCH_MODE")
+	if watchMode == "" {
+		watchMode = controller.WatchModeSingleNamespace
 	}
 
-	err = labelNamespace(context.TODO(), mgr, namespace)
-	if err != nil {
-		setupLog.Error(err, "unable to add labels to namespace")
+	podNamespace := os.Getenv("POD_NAMESPACE")
+	if podNamespace == "" {
+		podNamespace = defaultOperatorNamespace
+	}
+
+	var watchNamespace string
+	switch watchMode {
+	case controller.WatchModeSingleNamespace:
+		// Watch only the operator's own namespace.
+		watchNamespace = podNamespace
+		setupLog.Info("Watching single namespace", "namespace", watchNamespace)
+
+		// Preserve the existing behavior of labelling the operator namespace for
+		// Pod Security Admission. In multi-namespace mode, namespaces are opted
+		// in and labelled by the cluster admin instead.
+		if err = labelNamespace(context.TODO(), mgr, watchNamespace); err != nil {
+			setupLog.Error(err, "unable to add labels to namespace")
+			os.Exit(1)
+		}
+	case controller.WatchModeMultiNamespace:
+		// Watch every namespace labelled TrusteeNamespaceLabel=true. watchNamespace
+		// is left empty; the controllers filter by namespace label instead.
+		setupLog.Info("Watching all namespaces with label",
+			"label", controller.TrusteeNamespaceLabel+"=true")
+	default:
+		setupLog.Error(nil, "invalid WATCH_MODE; valid values are single-namespace and multi-namespace",
+			"WATCH_MODE", watchMode)
 		os.Exit(1)
 	}
 
 	if err = (&controller.KbsConfigReconciler{
-		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
-		IsOpenShift: isOpenShift,
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		IsOpenShift:    isOpenShift,
+		WatchMode:      watchMode,
+		WatchNamespace: watchNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KbsConfig")
 		os.Exit(1)
 	}
 
 	if err = (&controller.TrusteeConfigReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		WatchMode:      watchMode,
+		WatchNamespace: watchNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "TrusteeConfig")
 		os.Exit(1)

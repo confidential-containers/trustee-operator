@@ -214,6 +214,23 @@ type KbsConfigSpec struct {
 
 	// KbsDeploymentSpec is the struct for trustee deployment options
 	KbsDeploymentSpec KbsDeploymentSpec `json:"KbsDeploymentSpec,omitempty"`
+
+	// TrusteeVersion selects the operand (trustee/KBS) image to deploy.
+	// The image is resolved from the matching version.json bundled with the
+	// operator. When created from a TrusteeConfig, this is set to the resolved
+	// version. When creating a KbsConfig directly, it may be set to pin a
+	// specific operand version. If left empty on an existing KbsConfig, the
+	// operator pins the already-running operand image (legacy behavior) while
+	// still reconciling other changes; a newly created KbsConfig without a
+	// version uses "default".
+	// Set "default" to explicitly select the current stable version.
+	// An explicit trusteeVersion is authoritative and takes precedence over the
+	// KBS_IMAGE_NAME environment variable. If that version is not bundled with
+	// the operator, the existing operand image is pinned instead of rolled.
+	// Examples: "v0.23", "default"
+	// +optional
+	// +kubebuilder:validation:Pattern=`^(v\d+\.\d+|default)$`
+	TrusteeVersion string `json:"trusteeVersion,omitempty"`
 }
 
 // KbsConfigStatus defines the observed state of KbsConfig
@@ -321,6 +338,22 @@ type TrusteeConfigSpec struct {
 	// If not specified, defaults to "intermediate" profile (TLS 1.2+)
 	// +optional
 	TlsConfig *TlsConfig `json:"tlsConfig,omitempty"`
+
+	// TrusteeVersion specifies which trustee version to use for this deployment.
+	// Templates bundle configuration files and compatible operand images.
+	// If not specified on an existing TrusteeConfig, the operator pins the
+	// existing operand image and does not report a version (legacy behavior,
+	// e.g. after an operator upgrade); other changes still reconcile. Set
+	// "default" to explicitly use the current stable version. A newly created
+	// TrusteeConfig without a version uses "default".
+	// An explicit version is authoritative: its image is preserved across
+	// operator upgrades even if a newer operator no longer bundles its
+	// templates. In that case the existing operand image is pinned and the
+	// situation is reported in status instead of rolling to the new default.
+	// Examples: "v0.23", "default"
+	// +optional
+	// +kubebuilder:validation:Pattern=`^(v\d+\.\d+|default)$`
+	TrusteeVersion string `json:"trusteeVersion,omitempty"`
 }
 
 // TrusteeConfigStatus defines the observed state of TrusteeConfig
@@ -343,6 +376,13 @@ type TrusteeConfigStatus struct {
 	// surfaced in statusDescription.
 	// +optional
 	AppliedProfile ProfileType `json:"appliedProfile,omitempty"`
+
+	// TrusteeVersion indicates the trustee version currently deployed by this
+	// operator. It is empty when the version is unknown, e.g. for a legacy
+	// TrusteeConfig created before version selection was introduced, or when a
+	// legacy operand is preserved after an operator upgrade.
+	// +optional
+	TrusteeVersion string `json:"trusteeVersion,omitempty"`
 }
 
 //+kubebuilder:object:root=true

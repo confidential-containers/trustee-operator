@@ -22,10 +22,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"fmt"
-	"os"
 	"text/template"
+	"time"
 
 	"github.com/go-logr/logr"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -33,9 +34,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	confidentialcontainersorgv1alpha1 "github.com/confidential-containers/trustee-operator/api/v1alpha1"
 )
@@ -43,10 +46,21 @@ import (
 // TrusteeConfigReconciler reconciles a TrusteeConfig object
 type TrusteeConfigReconciler struct {
 	client.Client
-	Scheme        *runtime.Scheme
-	trusteeConfig *confidentialcontainersorgv1alpha1.TrusteeConfig
-	log           logr.Logger
-	namespace     string
+	Scheme          *runtime.Scheme
+	trusteeConfig   *confidentialcontainersorgv1alpha1.TrusteeConfig
+	templateManager *TemplateManager
+	// trusteeVersion is the resolved template version for the TrusteeConfig
+	// currently being reconciled (e.g. "v0.23"). It is empty for a legacy
+	// TrusteeConfig whose version is unknown; see Reconcile.
+	trusteeVersion string
+	log            logr.Logger
+	namespace      string
+	// WatchMode selects how many namespaces the operator reconciles:
+	// WatchModeSingleNamespace (default) or WatchModeMultiNamespace.
+	WatchMode string
+	// WatchNamespace is the single namespace to watch when WatchMode is
+	// WatchModeSingleNamespace. It is ignored in multi-namespace mode.
+	WatchNamespace string
 }
 
 //+kubebuilder:rbac:groups=confidentialcontainers.org,resources=trusteeconfigs,verbs=get;list;watch;create;update;patch;delete
@@ -87,6 +101,52 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, nil
 	}
 
+	// Resolve the trustee version from the spec.
+	//
+	// An empty version on a TrusteeConfig whose operand predates version
+	// selection means the object was created by an older operator. Its operand
+	// image must be preserved: an operator upgrade must not implicitly roll the
+	// operand or claim to know its version. Use the legacy reconciliation path
+	// in that case.
+	//
+	// Legacy status is sticky: the first time we observe a pre-existing,
+	// unversioned operand whose Deployment lacks the version-selection marker,
+	// we durably stamp the TrusteeConfig with LegacyOperandAnnotation. All later
+	// reconciles trust that annotation. This makes the decision immune to
+	// reconcile races that could otherwise add the marker to the Deployment and
+	// permanently flip the operand to version-managed.
+	requestedVersion := r.trusteeConfig.Spec.TrusteeVersion
+	if requestedVersion == "" {
+		legacy, err := r.resolveLegacy(ctx)
+		if err != nil {
+			r.log.Error(err, "Failed to determine whether the operand is legacy")
+			return ctrl.Result{}, err
+		}
+		if legacy {
+			return r.reconcileLegacyTrusteeConfig(ctx)
+		}
+
+		requestedVersion = DefaultTemplateVersion
+		r.log.Info("No trusteeVersion specified; using default",
+			"default", DefaultTemplateVersion)
+	}
+
+	trusteeMetadata, err := r.resolveTrusteeVersion(requestedVersion)
+	if err != nil {
+		// An explicitly pinned version may have been removed from a newer
+		// operator release. In that case preserve the existing operand and
+		// configuration and report it, rather than failing reconciliation and
+		// leaving the status stale. Only surface the error when there is no
+		// existing operand to preserve.
+		if handled, reconcileErr := r.reconcileUnavailableTrusteeVersion(ctx, requestedVersion, err); handled {
+			return ctrl.Result{}, reconcileErr
+		}
+		r.log.Error(err, "Failed to resolve trustee version")
+		return ctrl.Result{}, err
+	}
+	r.trusteeVersion = trusteeMetadata.Version
+	r.log.Info("Resolved trustee version", "requested", requestedVersion, "resolved", r.trusteeVersion)
+
 	// Build the KbsConfigSpec based on TrusteeConfig
 	kbsConfigSpec, err := r.buildKbsConfigSpec(ctx)
 	if err != nil {
@@ -108,6 +168,10 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		Name:       kbsConfig.Name,
 		Namespace:  kbsConfig.Namespace,
 	}
+
+	// Record the resolved trustee version actually deployed (not the raw user
+	// input, which may be empty or "default").
+	r.trusteeConfig.Status.TrusteeVersion = r.trusteeVersion
 	// TrusteeConfig is only considered ready when the underlying KbsConfig
 	// deployment is also ready. The Watches(&KbsConfig{}) in SetupWithManager
 	// will re-trigger this reconcile when KbsConfig.Status.IsReady transitions
@@ -148,10 +212,215 @@ func (r *TrusteeConfigReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	return ctrl.Result{}, nil
 }
 
+// resolveLegacy reports whether this (unversioned) TrusteeConfig is backed by a
+// legacy operand, using a sticky annotation so the decision is stable across
+// reconciles and races.
+//
+//   - If LegacyOperandAnnotation is already set on the TrusteeConfig, trust it.
+//   - Otherwise detect legacy from current cluster state (detectLegacyOperand).
+//     If legacy, durably stamp the annotation so it can never flip back.
+func (r *TrusteeConfigReconciler) resolveLegacy(ctx context.Context) (bool, error) {
+	if value, ok := r.trusteeConfig.Annotations[LegacyOperandAnnotation]; ok {
+		return value == "true", nil
+	}
+
+	legacy, err := r.detectLegacyOperand(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if legacy {
+		if err := r.stampLegacyAnnotation(ctx); err != nil {
+			return false, err
+		}
+	}
+
+	return legacy, nil
+}
+
+// detectLegacyOperand reports whether a pre-existing operand predates version
+// selection, based on current cluster state.
+//
+//   - No operand Deployment yet (fresh install): not legacy.
+//   - Deployment carries the marker annotation (created by a version-aware
+//     operator): not legacy; keep managing it.
+//   - Deployment lacks the marker (created by an older operator): legacy.
+func (r *TrusteeConfigReconciler) detectLegacyOperand(ctx context.Context) (bool, error) {
+	// Without an owned KbsConfig there is nothing deployed yet.
+	kbsConfig := &confidentialcontainersorgv1alpha1.KbsConfig{}
+	err := r.Get(ctx, client.ObjectKey{
+		Namespace: r.namespace,
+		Name:      r.getKbsConfigName(),
+	}, kbsConfig)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	deployment := &appsv1.Deployment{}
+	err = r.Get(ctx, client.ObjectKey{
+		Namespace: r.namespace,
+		Name:      KbsDeploymentName,
+	}, deployment)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			// A KbsConfig exists but its operand has not been created yet. This
+			// happens in the window between this controller creating the
+			// KbsConfig and the KbsConfig controller creating the Deployment.
+			// A version-aware KbsConfig (one with an explicit trusteeVersion) is
+			// never legacy. An unversioned one at this stage is a config this
+			// operator just created, so treat it as non-legacy too.
+			return false, nil
+		}
+		return false, err
+	}
+
+	_, versionAware := deployment.Annotations[KbsDeploymentVersionSelectionAnnotation]
+	return !versionAware, nil
+}
+
+// stampLegacyAnnotation durably records that this TrusteeConfig is legacy.
+func (r *TrusteeConfigReconciler) stampLegacyAnnotation(ctx context.Context) error {
+	if r.trusteeConfig.Annotations[LegacyOperandAnnotation] == "true" {
+		return nil
+	}
+	if r.trusteeConfig.Annotations == nil {
+		r.trusteeConfig.Annotations = make(map[string]string)
+	}
+	r.trusteeConfig.Annotations[LegacyOperandAnnotation] = "true"
+	r.log.Info("Marking TrusteeConfig as legacy to preserve the existing operand image across reconciles and upgrades",
+		"TrusteeConfig.Namespace", r.namespace, "TrusteeConfig.Name", r.trusteeConfig.Name)
+	return r.Update(ctx, r.trusteeConfig)
+}
+
+// reconcileLegacyTrusteeConfig handles a TrusteeConfig that was created before
+// the trusteeVersion field existed. The KbsConfig, operand image, and generated
+// configuration are left untouched so that upgrading the operator does not
+// implicitly upgrade the operand. The status deliberately does not report a
+// trustee version because it cannot be inferred from the cluster state.
+func (r *TrusteeConfigReconciler) reconcileLegacyTrusteeConfig(ctx context.Context) (ctrl.Result, error) {
+	kbsConfig := &confidentialcontainersorgv1alpha1.KbsConfig{}
+	err := r.Get(ctx, client.ObjectKey{
+		Namespace: r.namespace,
+		Name:      r.getKbsConfigName(),
+	}, kbsConfig)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			// Raced with deletion: reconcile again as a new TrusteeConfig.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		r.log.Error(err, "Failed to get KbsConfig for legacy TrusteeConfig")
+		return ctrl.Result{}, err
+	}
+
+	// No version means "unknown": the object predates version selection.
+	r.trusteeVersion = ""
+
+	r.log.Info("TrusteeConfig has no trusteeVersion and an existing KbsConfig; preserving existing operand and configuration",
+		"KbsConfig.Namespace", kbsConfig.Namespace, "KbsConfig.Name", kbsConfig.Name)
+
+	previousStatus := r.trusteeConfig.Status.DeepCopy()
+	r.trusteeConfig.Status.KbsConfigRef = &corev1.ObjectReference{
+		APIVersion: "confidentialcontainers.org/v1alpha1",
+		Kind:       "KbsConfig",
+		Name:       kbsConfig.Name,
+		Namespace:  kbsConfig.Namespace,
+	}
+	r.trusteeConfig.Status.TrusteeVersion = ""
+	r.trusteeConfig.Status.IsReady = kbsConfig.Status.IsReady
+	if kbsConfig.Status.IsReady {
+		r.trusteeConfig.Status.StatusDescription = "Legacy configuration preserved; set spec.trusteeVersion to manage the operand"
+	} else {
+		r.trusteeConfig.Status.StatusDescription = "Legacy configuration preserved; KbsConfig deployment is in progress"
+	}
+
+	if apiequality.Semantic.DeepEqual(*previousStatus, r.trusteeConfig.Status) {
+		return ctrl.Result{}, nil
+	}
+
+	if err := r.Status().Update(ctx, r.trusteeConfig); err != nil {
+		r.log.Error(err, "Failed to update legacy TrusteeConfig status")
+		return ctrl.Result{}, err
+	}
+
+	r.log.Info("Successfully reconciled legacy TrusteeConfig")
+	return ctrl.Result{}, nil
+}
+
+// reconcileUnavailableTrusteeVersion handles a TrusteeConfig that selects a
+// trustee version whose templates/version.json are not bundled with this
+// operator release (for example, a v0.23 operand pinned before upgrading to a
+// v0.24 operator that no longer ships v0.23 templates). When an operand already
+// exists, its KbsConfig, generated configuration, and Deployment are left
+// untouched and the situation is reported in the status. The bool reports
+// whether the situation was handled; false means there is no existing operand
+// and the caller should surface the resolution error.
+func (r *TrusteeConfigReconciler) reconcileUnavailableTrusteeVersion(ctx context.Context, requestedVersion string, resolveErr error) (bool, error) {
+	kbsConfig := &confidentialcontainersorgv1alpha1.KbsConfig{}
+	err := r.Get(ctx, client.ObjectKey{
+		Namespace: r.namespace,
+		Name:      r.getKbsConfigName(),
+	}, kbsConfig)
+	if err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return true, err
+	}
+
+	// Report the version that the frozen KbsConfig still selects, which is what
+	// the operand Deployment is expected to be running. If the KbsConfig was
+	// legacy/unversioned, the deployed version remains unknown.
+	r.trusteeVersion = kbsConfig.Spec.TrusteeVersion
+
+	r.log.Info("Requested trustee version is not bundled with this operator release; preserving existing operand and configuration",
+		"requested", requestedVersion, "preserved", kbsConfig.Spec.TrusteeVersion, "err", resolveErr)
+
+	previousStatus := r.trusteeConfig.Status.DeepCopy()
+	r.trusteeConfig.Status.KbsConfigRef = &corev1.ObjectReference{
+		APIVersion: "confidentialcontainers.org/v1alpha1",
+		Kind:       "KbsConfig",
+		Name:       kbsConfig.Name,
+		Namespace:  kbsConfig.Namespace,
+	}
+	r.trusteeConfig.Status.TrusteeVersion = kbsConfig.Spec.TrusteeVersion
+	r.trusteeConfig.Status.IsReady = kbsConfig.Status.IsReady
+	r.trusteeConfig.Status.StatusDescription = fmt.Sprintf(
+		"Requested trustee version %q is not available in this operator release; preserving existing operand and configuration",
+		requestedVersion)
+
+	if apiequality.Semantic.DeepEqual(*previousStatus, r.trusteeConfig.Status) {
+		return true, nil
+	}
+
+	if err := r.Status().Update(ctx, r.trusteeConfig); err != nil {
+		r.log.Error(err, "Failed to update TrusteeConfig status for unavailable trustee version")
+		return true, err
+	}
+
+	return true, nil
+}
+
 // SetupWithManager sets up the controller with the Manager.
 func (r *TrusteeConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// Initialize the template manager used to resolve versioned templates and
+	// operand image metadata.
+	r.getTemplateManager()
+
+	// Select the namespace filter based on the watch mode:
+	//   single-namespace: restrict to WatchNamespace (the operator's namespace)
+	//   multi-namespace:  restrict to namespaces labelled TrusteeNamespaceLabel=true
+	var watchPredicate predicate.Predicate
+	if r.WatchMode == WatchModeMultiNamespace {
+		watchPredicate = labeledNamespacePredicate(mgr.GetClient())
+	} else {
+		watchPredicate = namespacePredicate(r.WatchNamespace)
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}).
+		For(&confidentialcontainersorgv1alpha1.TrusteeConfig{}, builder.WithPredicates(watchPredicate)).
 		// Watch the KbsConfig this controller creates so that a status change
 		// (e.g. IsReady transitioning to true) re-triggers TrusteeConfig reconcile.
 		Watches(
@@ -367,7 +636,7 @@ func (r *TrusteeConfigReconciler) mergeKbsConfigSpecs(generatedSpec, manualSpec 
 
 // ensureSecretLabels patches standard labels onto an existing secret if missing.
 func (r *TrusteeConfigReconciler) ensureSecretLabels(ctx context.Context, secret *corev1.Secret, component string) error {
-	expected := standardLabels(r.trusteeConfig.Name, component)
+	expected := standardLabels(r.trusteeConfig.Name, component, r.trusteeVersion)
 	if hasStandardLabels(secret.Labels, expected) {
 		return nil
 	}
@@ -408,6 +677,32 @@ func profileTransitionDescription(applied, desired confidentialcontainersorgv1al
 		desired, applied)
 }
 
+// getTemplateManager returns the reconciler's template manager, creating it with
+// the default base path if it has not been initialized yet.
+func (r *TrusteeConfigReconciler) getTemplateManager() *TemplateManager {
+	if r.templateManager == nil {
+		r.templateManager = NewTemplateManager("")
+	}
+
+	return r.templateManager
+}
+
+// resolveTrusteeVersion validates the requested trustee version and returns its
+// metadata. The caller resolves an unset version explicitly; this function
+// expects a concrete version such as "v0.23" or "default".
+func (r *TrusteeConfigReconciler) resolveTrusteeVersion(requestedVersion string) (*VersionMetadata, error) {
+	if err := r.getTemplateManager().ValidateVersion(requestedVersion); err != nil {
+		return nil, fmt.Errorf("trustee version %q is not available: %w", requestedVersion, err)
+	}
+
+	metadata, err := r.getTemplateManager().GetVersionMetadata(requestedVersion)
+	if err != nil {
+		return nil, err
+	}
+
+	return metadata, nil
+}
+
 // buildKbsConfigSpec builds the KbsConfigSpec based on TrusteeConfig.
 // Returns an error if any required resource cannot be created so that
 // Reconcile can return the error and let controller-runtime retry rather
@@ -421,6 +716,10 @@ func (r *TrusteeConfigReconciler) buildKbsConfigSpec(ctx context.Context) (confi
 	}
 
 	spec.KbsDeploymentType = confidentialcontainersorgv1alpha1.DeploymentTypeAllInOne
+
+	// Propagate the resolved trustee version so the KbsConfig controller selects
+	// the matching operand image from version.json.
+	spec.TrusteeVersion = r.trusteeVersion
 
 	// Set default replicas to 1
 	defaultReplicas := int32(1)
@@ -604,24 +903,24 @@ func (r *TrusteeConfigReconciler) getHttpsCertSecretName() string {
 
 // generateKbsTomlConfig generates the TOML configuration for KBS
 func (r *TrusteeConfigReconciler) generateKbsTomlConfig() (string, error) {
-	var templateFile string
+	var templateName string
 
 	// Select template file based on profile type
 	switch r.trusteeConfig.Spec.Profile {
 	case confidentialcontainersorgv1alpha1.ProfileTypeRestrictive:
-		templateFile = "/config/templates/kbs-config-restricted.toml"
+		templateName = "kbs-config-restricted.toml"
 		r.log.Info("Using restricted configuration template")
 	case confidentialcontainersorgv1alpha1.ProfileTypePermissive:
-		templateFile = "/config/templates/kbs-config-permissive.toml"
+		templateName = "kbs-config-permissive.toml"
 		r.log.Info("Using permissive configuration template")
 	default:
 		return "", validateProfileType(r.trusteeConfig.Spec.Profile)
 	}
 
-	// Read the template file
-	templateContent, err := os.ReadFile(templateFile)
+	// Read the template file for the resolved trustee version
+	templateContent, err := r.getTemplateManager().LoadTemplate(r.trusteeVersion, templateName)
 	if err != nil {
-		r.log.Error(err, "Failed to read config template", "template", templateFile)
+		r.log.Error(err, "Failed to read config template", "template", templateName, "trusteeVersion", r.trusteeVersion)
 		return "", err
 	}
 
@@ -629,7 +928,7 @@ func (r *TrusteeConfigReconciler) generateKbsTomlConfig() (string, error) {
 	tlsData := GetTLSConfigFromTlsConfig(r.trusteeConfig.Spec.TlsConfig)
 
 	// Parse template
-	tmpl, err := template.New("kbs-config").Parse(string(templateContent))
+	tmpl, err := template.New("kbs-config").Parse(templateContent)
 	if err != nil {
 		r.log.Error(err, "Failed to parse template")
 		return "", fmt.Errorf("failed to parse template: %w", err)
@@ -657,6 +956,7 @@ func (r *TrusteeConfigReconciler) generateKbsConfigMap(ctx context.Context) (*co
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getKbsConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "kbs-config", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"kbs-config.toml": configToml,
@@ -749,7 +1049,7 @@ func (r *TrusteeConfigReconciler) generateKbsAuthSecret(ctx context.Context) (*c
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "auth"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "auth", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -776,7 +1076,7 @@ func (r *TrusteeConfigReconciler) generateKbsSampleSecret(ctx context.Context) (
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "sample"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "sample", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1001,7 +1301,7 @@ func (r *TrusteeConfigReconciler) generateHttpsKeySecret(keyData []byte) (*corev
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "https"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "https", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1024,7 +1324,7 @@ func (r *TrusteeConfigReconciler) generateHttpsCertSecret(certData []byte) (*cor
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "https"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "https", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1166,7 +1466,7 @@ func (r *TrusteeConfigReconciler) generateAttestationCertSecret(certData []byte)
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "attestation"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1199,7 +1499,7 @@ func (r *TrusteeConfigReconciler) generateAttestationKeySecret(keyData []byte) (
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      secretName,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.trusteeConfig.Name, "attestation"),
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation", r.trusteeVersion),
 		},
 		Type: corev1.SecretTypeOpaque,
 		Data: data,
@@ -1213,7 +1513,7 @@ func (r *TrusteeConfigReconciler) generateAttestationKeySecret(keyData []byte) (
 
 // generateResourcePolicyConfigMap creates a ConfigMap for resource policy
 func (r *TrusteeConfigReconciler) generateResourcePolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRego, err := generateResourcePolicyRego(r.isIBMSE(), string(r.trusteeConfig.Spec.Profile))
+	policyRego, err := generateResourcePolicyRego(r.getTemplateManager(), r.trusteeVersion, r.isIBMSE(), string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -1222,6 +1522,7 @@ func (r *TrusteeConfigReconciler) generateResourcePolicyConfigMap(ctx context.Co
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getResourcePolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "resource-policy", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			resourcePolicyFilename: policyRego,
@@ -1265,7 +1566,7 @@ func (r *TrusteeConfigReconciler) createOrUpdateResourcePolicyConfigMap(ctx cont
 
 // generateRvpsReferenceValuesConfigMap creates a ConfigMap for RVPS reference values
 func (r *TrusteeConfigReconciler) generateRvpsReferenceValuesConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	referenceValuesJson, err := generateRvpsReferenceValues()
+	referenceValuesJson, err := generateRvpsReferenceValues(r.getTemplateManager(), r.trusteeVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -1274,6 +1575,7 @@ func (r *TrusteeConfigReconciler) generateRvpsReferenceValuesConfigMap(ctx conte
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getRvpsReferenceValuesConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "rvps-reference-values", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"reference_value": referenceValuesJson,
@@ -1317,7 +1619,7 @@ func (r *TrusteeConfigReconciler) createOrUpdateRvpsReferenceValuesConfigMap(ctx
 
 // generateAttestationPolicyConfigMap creates a ConfigMap for CPU attestation policy
 func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRego, err := generateCpuAttestationPolicyRego(string(r.trusteeConfig.Spec.Profile))
+	policyRego, err := generateCpuAttestationPolicyRego(r.getTemplateManager(), r.trusteeVersion, string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -1326,6 +1628,7 @@ func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getCpuAttestationPolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation-policy-cpu", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"default_cpu.rego": policyRego,
@@ -1342,7 +1645,7 @@ func (r *TrusteeConfigReconciler) generateAttestationPolicyConfigMap(ctx context
 
 // generateGpuAttestationPolicyConfigMap creates a ConfigMap for GPU attestation policy
 func (r *TrusteeConfigReconciler) generateGpuAttestationPolicyConfigMap(ctx context.Context) (*corev1.ConfigMap, error) {
-	policyRegoGPU, err := generateGpuAttestationPolicyRego(string(r.trusteeConfig.Spec.Profile))
+	policyRegoGPU, err := generateGpuAttestationPolicyRego(r.getTemplateManager(), r.trusteeVersion, string(r.trusteeConfig.Spec.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -1351,6 +1654,7 @@ func (r *TrusteeConfigReconciler) generateGpuAttestationPolicyConfigMap(ctx cont
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      r.getGpuAttestationPolicyConfigMapName(),
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.trusteeConfig.Name, "attestation-policy-gpu", r.trusteeVersion),
 		},
 		Data: map[string]string{
 			"default_gpu.rego": policyRegoGPU,

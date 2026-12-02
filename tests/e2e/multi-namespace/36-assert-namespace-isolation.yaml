@@ -1,0 +1,20 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 180
+commands:
+  - script: |
+      set -e
+      A=""
+      B=""
+      for _ in $(seq 1 60); do
+        A=$(kubectl get service kbs-service -n tenant-a -o jsonpath='{.spec.type}' 2>/dev/null || true)
+        B=$(kubectl get service kbs-service -n tenant-b -o jsonpath='{.spec.type}' 2>/dev/null || true)
+        if [ "$A" = "NodePort" ] && [ "$B" = "ClusterIP" ]; then
+          echo "tenant-a service type: $A"
+          echo "tenant-b service type: $B"
+          exit 0
+        fi
+        sleep 2
+      done
+      echo "unexpected service types: tenant-a=$A tenant-b=$B"
+      exit 1

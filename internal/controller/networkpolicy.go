@@ -122,7 +122,7 @@ func (r *KbsConfigReconciler) newKbsNetworkPolicies() ([]*networkingv1.NetworkPo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kbsNetworkPolicyDenyAll,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.kbsConfig.Name, "network-policy"),
+			Labels:    standardLabels(r.kbsConfig.Name, "network-policy", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: kbsPodSelector,
@@ -170,7 +170,7 @@ func (r *KbsConfigReconciler) newKbsNetworkPolicies() ([]*networkingv1.NetworkPo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kbsNetworkPolicyAllowIngress,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.kbsConfig.Name, "network-policy"),
+			Labels:    standardLabels(r.kbsConfig.Name, "network-policy", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: kbsPodSelector,
@@ -190,7 +190,7 @@ func (r *KbsConfigReconciler) newKbsNetworkPolicies() ([]*networkingv1.NetworkPo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kbsNetworkPolicyAllowEgressDNS,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.kbsConfig.Name, "network-policy"),
+			Labels:    standardLabels(r.kbsConfig.Name, "network-policy", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: kbsPodSelector,
@@ -225,7 +225,7 @@ func (r *KbsConfigReconciler) newKbsNetworkPolicies() ([]*networkingv1.NetworkPo
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      kbsNetworkPolicyAllowEgressAttest,
 			Namespace: r.namespace,
-			Labels:    standardLabels(r.kbsConfig.Name, "network-policy"),
+			Labels:    standardLabels(r.kbsConfig.Name, "network-policy", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: networkingv1.NetworkPolicySpec{
 			PodSelector: kbsPodSelector,

@@ -1,0 +1,15 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |
+      set -e
+      # Keep the operator-level KBS_IMAGE_NAME override in place on purpose: an
+      # explicit trusteeVersion must take precedence over it, so each namespace
+      # still gets the operand image bundled in its selected version.json. This
+      # exercises the "pinned version wins over the env override" guarantee.
+      kubectl set env deployment/trustee-operator-controller-manager \
+        -n trustee-operator-system \
+        WATCH_MODE=multi-namespace \
+        KBS_IMAGE_NAME=ghcr.io/confidential-containers/key-broker-service:override-should-not-be-used
+      kubectl rollout status deployment/trustee-operator-controller-manager \
+        -n trustee-operator-system --timeout=180s

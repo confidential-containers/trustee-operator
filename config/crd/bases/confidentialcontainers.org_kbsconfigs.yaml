@@ -163,6 +163,23 @@ spec:
                   KbsServiceType is the type of service to create for KBS
                   Default value is ClusterIP
                 type: string
+              trusteeVersion:
+                description: |-
+                  TrusteeVersion selects the operand (trustee/KBS) image to deploy.
+                  The image is resolved from the matching version.json bundled with the
+                  operator. When created from a TrusteeConfig, this is set to the resolved
+                  version. When creating a KbsConfig directly, it may be set to pin a
+                  specific operand version. If left empty on an existing KbsConfig, the
+                  operator pins the already-running operand image (legacy behavior) while
+                  still reconciling other changes; a newly created KbsConfig without a
+                  version uses "default".
+                  Set "default" to explicitly select the current stable version.
+                  An explicit trusteeVersion is authoritative and takes precedence over the
+                  KBS_IMAGE_NAME environment variable. If that version is not bundled with
+                  the operator, the existing operand image is pinned instead of rolled.
+                  Examples: "v0.23", "default"
+                pattern: ^(v\d+\.\d+|default)$
+                type: string
             type: object
           status:
             description: KbsConfigStatus defines the observed state of KbsConfig

@@ -50,11 +50,28 @@ import (
 // KbsConfigReconciler reconciles a KbsConfig object
 type KbsConfigReconciler struct {
 	client.Client
-	Scheme    *runtime.Scheme
-	Recorder  events.EventRecorder
-	kbsConfig *confidentialcontainersorgv1alpha1.KbsConfig
-	log       logr.Logger
+	Scheme          *runtime.Scheme
+	Recorder        events.EventRecorder
+	kbsConfig       *confidentialcontainersorgv1alpha1.KbsConfig
+	templateManager *TemplateManager
+	// pinnedKbsImage, when non-empty, forces the all-in-one KBS container to use
+	// this exact image instead of resolving one. It is set per-reconcile when an
+	// existing operand's image must be preserved (e.g. a legacy, unversioned
+	// operand created before version selection, or an explicitly pinned version
+	// whose templates are no longer bundled). User edits to the rest of the
+	// KbsConfig still reconcile; only the image is held steady.
+	pinnedKbsImage string
+	log            logr.Logger
+	// namespace holds the namespace of the KbsConfig currently being reconciled.
+	// It is set per-reconcile from req.Namespace so the controller works in both
+	// single- and multi-namespace watch modes.
 	namespace string
+	// WatchMode selects how many namespaces the operator reconciles:
+	// WatchModeSingleNamespace (default) or WatchModeMultiNamespace.
+	WatchMode string
+	// WatchNamespace is the single namespace to watch when WatchMode is
+	// WatchModeSingleNamespace. It is ignored in multi-namespace mode.
+	WatchNamespace string
 	// IsOpenShift toggles OpenShift-specific NetworkPolicy peers (openshift-dns
 	// namespace, ingress router). It defaults to false, i.e. vanilla Kubernetes behavior.
 	IsOpenShift bool
@@ -66,7 +83,7 @@ type KbsConfigReconciler struct {
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
-//+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;update
+//+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;update
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=config.openshift.io,resources=proxies,verbs=get;list;watch
 //+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -86,6 +103,10 @@ type KbsConfigReconciler struct {
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.14.1/pkg/reconcile
 func (r *KbsConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	r.log.Info("Reconciling KbsConfig", "name", req.Name, "namespace", req.Namespace)
+
+	// Reconcile against the namespace of the request so the controller handles
+	// resources in any watched namespace, not just the operator's own.
+	r.namespace = req.Namespace
 
 	// Get the KbsConfig instance
 	r.kbsConfig = &confidentialcontainersorgv1alpha1.KbsConfig{}
@@ -179,10 +200,18 @@ func (r *KbsConfigReconciler) finalizeKbsConfig(ctx context.Context) error {
 		Name:      KbsDeploymentName,
 	}, deployment)
 	if err != nil {
+		// The Deployment may already be gone, e.g. deleted by owner-reference
+		// garbage collection when the namespace is terminating. Treat that as
+		// success so the finalizer can be removed; otherwise the KbsConfig (and
+		// its namespace) would be stuck.
+		if k8serrors.IsNotFound(err) {
+			r.log.Info("KBS deployment already deleted; nothing to finalize")
+			return nil
+		}
 		return err
 	}
 	err = r.Delete(ctx, deployment)
-	if err != nil {
+	if err != nil && !k8serrors.IsNotFound(err) {
 		return err
 	}
 	return nil
@@ -254,6 +283,7 @@ func (r *KbsConfigReconciler) newKbsService(ctx context.Context) *corev1.Service
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: r.namespace,
 			Name:      KbsServiceName,
+			Labels:    standardLabels(r.kbsConfig.Name, "service", r.kbsConfig.Spec.TrusteeVersion),
 		},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{
@@ -284,6 +314,10 @@ func (r *KbsConfigReconciler) newKbsService(ctx context.Context) *corev1.Service
 // Errors are logged by the callee and hence no error is logged in this method
 func (r *KbsConfigReconciler) deployOrUpdateKbsDeployment(ctx context.Context) (bool, error) {
 
+	// Reset any image pin from a previous reconcile; it is recomputed below for
+	// the current Deployment.
+	r.pinnedKbsImage = ""
+
 	// Check if the deployment name kbs-deployment in r.namespace already exists
 	// If it does, update the deployment
 	// If it does not, create the deployment
@@ -295,6 +329,16 @@ func (r *KbsConfigReconciler) deployOrUpdateKbsDeployment(ctx context.Context) (
 	}, found)
 
 	if err != nil && k8serrors.IsNotFound(err) {
+		// An explicit trusteeVersion must resolve before a new operand can be
+		// created. Do not silently fall back to KBS_IMAGE_NAME or :latest when
+		// the pinned version is not bundled with this operator release.
+		if _, pinned, err := r.pinnedVersionMetadata(); pinned && err != nil {
+			r.Recorder.Eventf(r.kbsConfig, nil, corev1.EventTypeWarning,
+				"TrusteeVersionUnavailable", "TrusteeVersionUnavailable",
+				"Trustee version %q is not bundled with this operator release", r.kbsConfig.Spec.TrusteeVersion)
+			return false, fmt.Errorf("cannot create trustee deployment: %w", err)
+		}
+
 		// Create the deployment
 		r.log.Info("Creating a new deployment", "Deployment.Namespace", r.namespace, "Deployment.Name", KbsDeploymentName)
 		deployment, err := r.newKbsDeployment(ctx)
@@ -315,6 +359,53 @@ func (r *KbsConfigReconciler) deployOrUpdateKbsDeployment(ctx context.Context) (
 		// Unknown error
 		return false, err
 	}
+
+	// Determine whether the operand image must be held steady for this existing
+	// Deployment. The image is pinned (preserved) in two cases, but the rest of
+	// the KbsConfig still reconciles so user edits (replicas, env, config, etc.)
+	// roll out normally:
+	//
+	//   - Legacy/unversioned operand: a KbsConfig with no trusteeVersion whose
+	//     Deployment predates version selection (no marker annotation). An
+	//     operator upgrade must not change its image.
+	//   - Pinned-but-unavailable version: an explicit trusteeVersion whose
+	//     templates/version.json are no longer bundled with this operator
+	//     release. The pinned image must survive the upgrade.
+	//
+	// Deployments created by a version-aware operator carry a marker annotation
+	// even when no version is selected, so brand-new unversioned configurations
+	// are not treated as legacy.
+	preserveImage, reason := r.shouldPreserveOperandImage(found)
+	r.pinnedKbsImage = ""
+	if preserveImage {
+		r.pinnedKbsImage = existingKbsImage(found)
+		r.log.Info("Preserving the existing operand image while reconciling other KbsConfig changes",
+			"Deployment.Namespace", r.namespace, "Deployment.Name", KbsDeploymentName,
+			"pinnedImage", r.pinnedKbsImage, "reason", reason)
+		if reason == preserveReasonVersionUnavailable {
+			r.Recorder.Eventf(r.kbsConfig, nil, corev1.EventTypeWarning,
+				"TrusteeVersionUnavailable", "TrusteeVersionUnavailable",
+				"Trustee version %q is not bundled with this operator release; preserving the existing operand image", r.kbsConfig.Spec.TrusteeVersion)
+		}
+
+		// Durably record a legacy operand so later reconciles and races never
+		// flip it to version-managed (e.g. after the Deployment gets the
+		// version-selection marker).
+		if reason == preserveReasonLegacy {
+			if err := r.stampKbsConfigLegacyAnnotation(ctx); err != nil {
+				return false, err
+			}
+		}
+
+		// If there is no resolvable existing image to pin to, leave the
+		// Deployment untouched rather than risk rolling to a different image.
+		if r.pinnedKbsImage == "" {
+			r.log.Info("Cannot determine the existing operand image to preserve; leaving the deployment untouched",
+				"Deployment.Namespace", r.namespace, "Deployment.Name", KbsDeploymentName)
+			return false, r.addKbsConfigFinalizer(ctx)
+		}
+	}
+
 	// Update the found deployment and write the result back if there are any changes
 	updated, err := r.updateKbsDeployment(ctx, found)
 	if err != nil {
@@ -343,6 +434,17 @@ func (r *KbsConfigReconciler) addKbsConfigFinalizer(ctx context.Context) error {
 
 // newKbsDeployment returns a new deployment for the KBS instance
 func (r *KbsConfigReconciler) newKbsDeployment(ctx context.Context) (*appsv1.Deployment, error) {
+	// Refuse to build a deployment for an explicitly pinned version whose
+	// templates/version.json are not bundled with this operator release, unless
+	// the caller has pinned the image to preserve (updating an existing
+	// Deployment). For a brand-new deployment there is no image to preserve, so
+	// surface the error instead of falling back to another image.
+	if r.pinnedKbsImage == "" {
+		if _, pinned, err := r.pinnedVersionMetadata(); pinned && err != nil {
+			return nil, err
+		}
+	}
+
 	// Set replica count
 	replicas := int32(1)
 	if r.kbsConfig.Spec.KbsDeploymentSpec.Replicas != nil {
@@ -625,11 +727,20 @@ func (r *KbsConfigReconciler) newKbsDeployment(ctx context.Context) (*appsv1.Dep
 		return nil, err
 	}
 
-	// Create the deployment
+	// Create the deployment. The pod selector (labels) is kept minimal and
+	// stable ("app: kbs") because selectors are immutable; the version label is
+	// added only to the Deployment's own metadata.
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      KbsDeploymentName,
 			Namespace: r.namespace,
+			Labels:    standardLabels(r.kbsConfig.Name, "deployment", r.kbsConfig.Spec.TrusteeVersion),
+			// Mark deployments created by a version-aware operator. Upgrade
+			// reconciliation uses this to distinguish them from operands that
+			// predate trusteeVersion and must be left untouched.
+			Annotations: map[string]string{
+				KbsDeploymentVersionSelectionAnnotation: "true",
+			},
 		},
 		Spec: appsv1.DeploymentSpec{
 			Replicas: &replicas,
@@ -778,13 +889,151 @@ func (r *KbsConfigReconciler) buildSecretConverterInitContainer(volumeMounts []c
 	}, nil
 }
 
+// getTemplateManager returns the reconciler's template manager, creating it with
+// the default base path if it has not been initialized yet.
+func (r *KbsConfigReconciler) getTemplateManager() *TemplateManager {
+	if r.templateManager == nil {
+		r.templateManager = NewTemplateManager("")
+	}
+
+	return r.templateManager
+}
+
+// pinnedVersionMetadata returns the metadata for an explicitly selected
+// trustee version. The bool reports whether a version was explicitly selected
+// on the KbsConfig. The error is non-nil when a version was selected but its
+// templates or version.json are not bundled with this operator release.
+func (r *KbsConfigReconciler) pinnedVersionMetadata() (*VersionMetadata, bool, error) {
+	version := r.kbsConfig.Spec.TrusteeVersion
+	if version == "" {
+		return nil, false, nil
+	}
+
+	metadata, err := r.getTemplateManager().GetVersionMetadata(version)
+	if err != nil {
+		return nil, true, err
+	}
+
+	return metadata, true, nil
+}
+
+// resolveTrusteeImage returns the operand image from the version.json of the
+// trustee version selected on the KbsConfig. An unset version resolves through
+// the "default" symlink. It returns an empty string if the version cannot be
+// resolved. Callers must not fall back to a different image when an explicit
+// version was requested; see deployOrUpdateKbsDeployment.
+func (r *KbsConfigReconciler) resolveTrusteeImage() string {
+	version := r.kbsConfig.Spec.TrusteeVersion
+
+	metadata, err := r.getTemplateManager().GetVersionMetadata(version)
+	if err != nil {
+		r.log.Error(err, "Failed to resolve trustee image from version metadata",
+			"trusteeVersion", version)
+		return ""
+	}
+
+	return metadata.TrusteeImage
+}
+
+// preserveReason explains why an existing operand image is held steady.
+type preserveReason string
+
+const (
+	preserveReasonNone               preserveReason = ""
+	preserveReasonLegacy             preserveReason = "legacy-operand"
+	preserveReasonVersionUnavailable preserveReason = "pinned-version-unavailable"
+)
+
+// shouldPreserveOperandImage reports whether the image of an existing operand
+// Deployment must be held steady, and why. The rest of the KbsConfig still
+// reconciles; only the image is pinned. This returns true when:
+//
+//   - the KbsConfig has no trusteeVersion and the Deployment predates version
+//     selection (no marker annotation): a legacy operand that an operator
+//     upgrade must not re-image; or
+//   - the KbsConfig pins an explicit trusteeVersion whose templates/version.json
+//     are no longer bundled with this operator release.
+func (r *KbsConfigReconciler) shouldPreserveOperandImage(found *appsv1.Deployment) (bool, preserveReason) {
+	if r.kbsConfig.Spec.TrusteeVersion == "" {
+		// Sticky: once a KbsConfig is known to back a legacy operand, always
+		// preserve its image regardless of the Deployment marker. This is immune
+		// to reconcile races that could add the marker and flip the operand to
+		// version-managed.
+		if r.kbsConfig.Annotations[LegacyOperandAnnotation] == "true" {
+			return true, preserveReasonLegacy
+		}
+		if _, versionAware := found.Annotations[KbsDeploymentVersionSelectionAnnotation]; !versionAware {
+			return true, preserveReasonLegacy
+		}
+		return false, preserveReasonNone
+	}
+
+	if _, pinned, err := r.pinnedVersionMetadata(); pinned && err != nil {
+		return true, preserveReasonVersionUnavailable
+	}
+
+	return false, preserveReasonNone
+}
+
+// stampKbsConfigLegacyAnnotation durably records that this KbsConfig backs a
+// legacy operand, making the preserve-image decision sticky.
+func (r *KbsConfigReconciler) stampKbsConfigLegacyAnnotation(ctx context.Context) error {
+	if r.kbsConfig.Annotations[LegacyOperandAnnotation] == "true" {
+		return nil
+	}
+	if r.kbsConfig.Annotations == nil {
+		r.kbsConfig.Annotations = make(map[string]string)
+	}
+	r.kbsConfig.Annotations[LegacyOperandAnnotation] = "true"
+	r.log.Info("Marking KbsConfig as legacy to preserve the existing operand image across reconciles and upgrades",
+		"KbsConfig.Namespace", r.namespace, "KbsConfig.Name", r.kbsConfig.Name)
+	return r.Update(ctx, r.kbsConfig)
+}
+
+// existingKbsImage returns the image of the "kbs" container in an existing
+// Deployment, or "" if it cannot be found. It is used to pin the operand image
+// when an existing Deployment must keep running its current image.
+func existingKbsImage(deployment *appsv1.Deployment) string {
+	for _, c := range deployment.Spec.Template.Spec.Containers {
+		if c.Name == "kbs" {
+			return c.Image
+		}
+	}
+	return ""
+}
+
 func (r *KbsConfigReconciler) buildKbsContainer(volumeMounts []corev1.VolumeMount,
 	securityContext *corev1.SecurityContext, env []corev1.EnvVar,
 	kbsDeploymentType confidentialcontainersorgv1alpha1.DeploymentType) corev1.Container {
 	var imageName string
 	if kbsDeploymentType == confidentialcontainersorgv1alpha1.DeploymentTypeAllInOne {
-		imageName = os.Getenv("KBS_IMAGE_NAME")
+		// Image selection precedence (AllInOne only):
+		//  0. pinnedKbsImage, when set, preserves the image of an existing
+		//     operand (legacy/unversioned, or a pinned version whose templates
+		//     are gone). This holds the image steady while still allowing the
+		//     rest of the KbsConfig to reconcile.
+		//  1. trusteeImage from version.json when a trusteeVersion is selected
+		//     (explicit versions, including "default", are authoritative and
+		//     must not be overridden by the operator-wide KBS_IMAGE_NAME)
+		//  2. KBS_IMAGE_NAME env var (operator-level override for dev/airgap
+		//     when no version is selected)
+		//  3. trusteeImage from the default version.json
+		//  4. DefaultKbsImageName (hardcoded last-resort fallback)
+		switch {
+		case r.pinnedKbsImage != "":
+			imageName = r.pinnedKbsImage
+		case r.kbsConfig.Spec.TrusteeVersion != "":
+			imageName = r.resolveTrusteeImage()
+		default:
+			imageName = os.Getenv("KBS_IMAGE_NAME")
+			if imageName == "" {
+				imageName = r.resolveTrusteeImage()
+			}
+		}
 	} else {
+		// The bundled version metadata only describes the all-in-one operand
+		// image. Microservices images are supplied by the operator through
+		// KBS_IMAGE_NAME_MICROSERVICES, AS_IMAGE_NAME, and RVPS_IMAGE_NAME.
 		imageName = os.Getenv("KBS_IMAGE_NAME_MICROSERVICES")
 	}
 	if imageName == "" {
@@ -1037,13 +1286,44 @@ func (r *KbsConfigReconciler) updateKbsDeployment(ctx context.Context, deploymen
 	desiredTemplate := newDeployment.Spec.Template.DeepCopy()
 	desiredReplicas := newDeployment.Spec.Replicas
 
-	if apiequality.Semantic.DeepEqual(deployment.Spec.Template, *desiredTemplate) &&
-		apiequality.Semantic.DeepEqual(deployment.Spec.Replicas, desiredReplicas) {
-		return false, nil
+	changed := false
+
+	if !apiequality.Semantic.DeepEqual(deployment.Spec.Template, *desiredTemplate) {
+		deployment.Spec.Template = *desiredTemplate
+		changed = true
 	}
 
-	deployment.Spec.Template = *desiredTemplate
-	deployment.Spec.Replicas = desiredReplicas
+	if !apiequality.Semantic.DeepEqual(deployment.Spec.Replicas, desiredReplicas) {
+		deployment.Spec.Replicas = desiredReplicas
+		changed = true
+	}
+
+	// Keep operator-managed metadata in sync as well (notably the
+	// app.kubernetes.io/version label), so the Deployment metadata cannot
+	// disagree with the operand image after a version change. Existing user
+	// labels and annotations are preserved.
+	if deployment.Labels == nil {
+		deployment.Labels = make(map[string]string)
+	}
+	for key, value := range newDeployment.Labels {
+		if deployment.Labels[key] != value {
+			deployment.Labels[key] = value
+			changed = true
+		}
+	}
+	if deployment.Annotations == nil {
+		deployment.Annotations = make(map[string]string)
+	}
+	for key, value := range newDeployment.Annotations {
+		if deployment.Annotations[key] != value {
+			deployment.Annotations[key] = value
+			changed = true
+		}
+	}
+
+	if !changed {
+		return false, nil
+	}
 
 	err = r.Update(ctx, deployment)
 	if err != nil {
@@ -1055,15 +1335,9 @@ func (r *KbsConfigReconciler) updateKbsDeployment(ctx context.Context, deploymen
 // SetupWithManager sets up the controller with the Manager.
 func (r *KbsConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
-	// Get the namespace that the controller is running in
-	r.namespace = os.Getenv("POD_NAMESPACE")
-	if r.namespace == "" {
-		r.namespace = KbsOperatorNamespace
-	}
-
 	// Create a logr instance and assign it to r.log
 	r.log = ctrl.Log.WithName("kbsconfig-controller")
-	r.log = r.log.WithValues("kbsconfig", r.namespace)
+	r.log = r.log.WithValues("watchMode", r.WatchMode)
 
 	// Create an event recorder for emitting Kubernetes events
 	r.Recorder = mgr.GetEventRecorder("kbsconfig-controller")
@@ -1078,21 +1352,26 @@ func (r *KbsConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return err
 	}
 
+	// Select the namespace filter based on the watch mode:
+	//   single-namespace: restrict to WatchNamespace (the operator's namespace)
+	//   multi-namespace:  restrict to namespaces labelled TrusteeNamespaceLabel=true
+	watchPredicate := r.watchPredicate(mgr)
+
 	// Create a new controller and add a watch for KbsConfig including the following secondary resources:
-	// KbsConfigMap, KbsSecret, KbsAsConfigMap, KbsRvpsConfigMap in the same namespace as the controller
+	// KbsConfigMap, KbsSecret, KbsAsConfigMap, KbsRvpsConfigMap in the watched namespace(s)
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&confidentialcontainersorgv1alpha1.KbsConfig{}).
+		For(&confidentialcontainersorgv1alpha1.KbsConfig{}, builder.WithPredicates(watchPredicate)).
 		// Watch externally-referenced ConfigMaps and Secrets (not owned by KbsConfig)
 		// so that changes to user-supplied configuration trigger reconciliation.
 		Watches(
 			&corev1.ConfigMap{},
 			handler.EnqueueRequestsFromMapFunc(configMapMapper),
-			builder.WithPredicates(namespacePredicate(r.namespace)),
+			builder.WithPredicates(watchPredicate),
 		).
 		Watches(
 			&corev1.Secret{},
 			handler.EnqueueRequestsFromMapFunc(secretMapper),
-			builder.WithPredicates(namespacePredicate(r.namespace)),
+			builder.WithPredicates(watchPredicate),
 		).
 		// Watch ConfigMaps and Secrets owned by KbsConfig so that accidental
 		// deletion triggers reconciliation and the controller recreates them.
@@ -1204,6 +1483,17 @@ func secretToKbsConfigMapper(c client.Client, log logr.Logger) (handler.MapFunc,
 	return mapperFunc, nil
 }
 
+// watchPredicate returns the namespace filter to apply to watched resources,
+// based on the configured watch mode. In single-namespace mode it restricts to
+// WatchNamespace; in multi-namespace mode it restricts to namespaces labelled
+// TrusteeNamespaceLabel=true.
+func (r *KbsConfigReconciler) watchPredicate(mgr ctrl.Manager) predicate.Predicate {
+	if r.WatchMode == WatchModeMultiNamespace {
+		return labeledNamespacePredicate(mgr.GetClient())
+	}
+	return namespacePredicate(r.WatchNamespace)
+}
+
 // namespacePredicate is a custom predicate function that filters resources based on the namespace.
 func namespacePredicate(namespace string) predicate.Predicate {
 	return predicate.Funcs{
@@ -1226,6 +1516,44 @@ func namespacePredicate(namespace string) predicate.Predicate {
 func isResourceInNamespace(obj metav1.Object, namespace string) bool {
 
 	return obj.GetNamespace() == namespace
+}
+
+// labeledNamespacePredicate filters resources to only those residing in a
+// namespace labelled with TrusteeNamespaceLabel=true. It is used in
+// multi-namespace watch mode so the operator only manages namespaces that a
+// cluster admin has explicitly opted in.
+func labeledNamespacePredicate(c client.Client) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			return hasNamespaceLabel(c, e.Object)
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return hasNamespaceLabel(c, e.ObjectNew)
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			return hasNamespaceLabel(c, e.Object)
+		},
+		GenericFunc: func(e event.GenericEvent) bool {
+			return hasNamespaceLabel(c, e.Object)
+		},
+	}
+}
+
+// hasNamespaceLabel reports whether the object's namespace carries the
+// TrusteeNamespaceLabel=true label. Cluster-scoped objects and namespaces that
+// cannot be fetched are treated as not opted in.
+func hasNamespaceLabel(c client.Client, obj client.Object) bool {
+	namespaceName := obj.GetNamespace()
+	if namespaceName == "" {
+		return false
+	}
+
+	ns := &corev1.Namespace{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: namespaceName}, ns); err != nil {
+		return false
+	}
+
+	return ns.Labels[TrusteeNamespaceLabel] == "true"
 }
 
 // updateKbsConfigStatus checks the deployment status and updates KbsConfig accordingly

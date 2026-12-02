@@ -1,0 +1,9 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestStep
+commands:
+  - script: |
+      set -e
+      kubectl set env deployment/trustee-operator-controller-manager \
+        -n trustee-operator-system WATCH_MODE=multi-namespace
+      kubectl rollout status deployment/trustee-operator-controller-manager \
+        -n trustee-operator-system --timeout=180s

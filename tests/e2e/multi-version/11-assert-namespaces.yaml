@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-default
+  labels:
+    trustee.confidentialcontainers.org/enabled: "true"
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tenant-v023
+  labels:
+    trustee.confidentialcontainers.org/enabled: "true"

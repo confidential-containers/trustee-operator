@@ -16,19 +16,8 @@ limitations under the License.
 
 package controllers
 
-import (
-	"os"
-)
-
 // generateRvpsReferenceValues generates the RVPS reference values JSON content
-func generateRvpsReferenceValues() (string, error) {
-	templateFile := "/config/templates/rvps-reference-values.json"
-
-	// Read the template file
-	referenceValuesBytes, err := os.ReadFile(templateFile)
-	if err != nil {
-		return "", err
-	}
-
-	return string(referenceValuesBytes), nil
+// for the resolved trustee version.
+func generateRvpsReferenceValues(tm *TemplateManager, version string) (string, error) {
+	return tm.LoadTemplate(version, "rvps-reference-values.json")
 }

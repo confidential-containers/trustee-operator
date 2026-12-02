@@ -1,0 +1,13 @@
+apiVersion: kuttl.dev/v1beta1
+kind: TestAssert
+timeout: 120
+commands:
+  - script: |
+      set -e
+      kubectl get configmap trusteeconfig-sample-kbs-config -n tenant-default \
+        -o jsonpath='{.data.kbs-config\.toml}' > /tmp/kbs-config-default.toml
+      kubectl get configmap trusteeconfig-sample-kbs-config -n tenant-v023 \
+        -o jsonpath='{.data.kbs-config\.toml}' > /tmp/kbs-config-v023.toml
+      diff -u ../../../config/templates/v0.23/kbs-config-permissive.toml /tmp/kbs-config-default.toml
+      diff -u ../../../config/templates/v0.23/kbs-config-permissive.toml /tmp/kbs-config-v023.toml
+      rm -f /tmp/kbs-config-default.toml /tmp/kbs-config-v023.toml
